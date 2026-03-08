@@ -3,8 +3,6 @@ package main
 import "C"
 import (
 	"context"
-	"encoding/binary"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -34,7 +32,7 @@ func main() {
 	client, err := disgo.New(token,
 		bot.WithGatewayConfigOpts(gateway.WithIntents(gateway.IntentGuildVoiceStates)),
 		bot.WithEventListenerFunc(func(e *events.Ready) {
-			go play(e.Client())
+			go detectSpeak(e.Client())
 		}),
 		bot.WithVoiceManagerConfigOpts(
 			voice.WithDaveSessionCreateFunc(golibdave.NewSession),
@@ -62,7 +60,7 @@ func main() {
 	<-s
 }
 
-func play(client *bot.Client) {
+func detectSpeak(client *bot.Client) {
 	conn := client.VoiceManager.CreateConn(guildID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
@@ -71,57 +69,22 @@ func play(client *bot.Client) {
 		panic("error connecting to voice channel: " + err.Error())
 	}
 	defer func() {
+		time.Sleep(time.Second * 10)
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second*10)
 		defer closeCancel()
 		conn.Close(closeCtx)
 	}()
 
-	if err := conn.SetSpeaking(ctx, voice.SpeakingFlagMicrophone); err != nil {
-		panic("error setting speaking flag: " + err.Error())
-	}
-	go func() {
-		for {
-			if _, err := conn.UDP().ReadPacket(); err != nil {
-				slog.Error("error reading udp packet", slog.Any("err", err))
-				return
+	conn.SetEventHandlerFunc(func(gateway voice.Gateway, opCode voice.Opcode, seq int, data voice.GatewayMessageData) {
+		slog.Info("conn event", "opCode", opCode, "seq", seq)
+		if opCode == voice.OpcodeSpeaking {
+			if speaking, ok := data.(voice.GatewayMessageDataSpeaking); ok {
+				if (speaking.Speaking & voice.SpeakingFlagMicrophone) != 0 {
+					slog.Info("speaking", "user", speaking.UserID)
+				} else {
+					slog.Info("not speaking", "user", speaking.UserID)
+				}
 			}
 		}
-	}()
-	for {
-		writeOpus(conn.UDP())
-	}
-}
-
-// writeOpus reads from the included `nico.dca` file in the [DCA0] file format
-// and writes its Opus frames to the io.Writer.
-//
-// [DCA0]: https://github.com/bwmarrin/dca/wiki/DCA0-specification
-func writeOpus(w io.Writer) {
-	file, err := os.Open("nico.dca")
-	if err != nil {
-		panic("error opening file: " + err.Error())
-	}
-	ticker := time.NewTicker(time.Millisecond * 20)
-	defer ticker.Stop()
-
-	var frameLen int16
-	// Don't wait for the first tick, run immediately.
-	for ; true; <-ticker.C {
-		err = binary.Read(file, binary.LittleEndian, &frameLen)
-		if err != nil {
-			if err == io.EOF {
-				_ = file.Close()
-				return
-			}
-			panic("error reading file: " + err.Error())
-			return
-		}
-
-		// Copy the frame.
-		_, err = io.CopyN(w, file, int64(frameLen))
-		if err != nil && err != io.EOF {
-			_ = file.Close()
-			return
-		}
-	}
+	})
 }
